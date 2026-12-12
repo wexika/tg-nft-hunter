@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ssl
+
 from hunter.config import Settings
 from hunter.db.engine import database_engine_kwargs
 
@@ -20,7 +22,10 @@ def test_supabase_pooler_enables_ssl_and_disables_statement_cache() -> None:
     )
     connect_args = kwargs["connect_args"]
     assert isinstance(connect_args, dict)
-    assert connect_args["ssl"] is True
+    context = connect_args["ssl"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is False
+    assert context.verify_mode == ssl.CERT_NONE
     assert connect_args["statement_cache_size"] == 0
 
 

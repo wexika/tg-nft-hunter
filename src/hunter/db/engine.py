@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ssl as ssl_module
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -7,6 +8,13 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from hunter.db.tables import Base
+
+
+def _supabase_ssl_context() -> ssl_module.SSLContext:
+    context = ssl_module.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl_module.CERT_NONE
+    return context
 
 
 def database_engine_kwargs(url: str, *, ssl: bool = False) -> dict[str, object]:
@@ -21,7 +29,9 @@ def database_engine_kwargs(url: str, *, ssl: bool = False) -> dict[str, object]:
 
     connect_args: dict[str, object] = {}
     host = (parsed.host or "").casefold()
-    if ssl or "supabase.com" in host or "supabase.co" in host:
+    if "supabase.com" in host or "supabase.co" in host:
+        connect_args["ssl"] = _supabase_ssl_context()
+    elif ssl:
         connect_args["ssl"] = True
     if "pooler.supabase.com" in host:
         connect_args["statement_cache_size"] = 0

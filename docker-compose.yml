@@ -1,0 +1,28 @@
+services:
+  bot:
+    build: .
+    container_name: tg-nft-hunter
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      DATA_DIR: /app/data
+
+  # Для PostgreSQL:
+  # 1) раскомментируйте сервис db и зависимость bot
+  # 2) в .env поставьте
+  #    DATABASE_URL=postgresql+asyncpg://hunter:hunter@db:5432/hunter
+  #
+  # db:
+  #   image: postgres:16-alpine
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: hunter
+  #     POSTGRES_PASSWORD: hunter
+  #     POSTGRES_DB: hunter
+  #   volumes:
+  #     - pgdata:/var/lib/postgresql/data
+  #
+  # volumes:
+  #   pgdata:

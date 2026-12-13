@@ -12,8 +12,10 @@ from hunter.db.repo import (
     get_or_create_user,
     recent_alert_exists,
     record_alert,
+    sync_admin_flags,
     upsert_listings,
 )
+from hunter.db.tables import User
 from hunter.domain import Listing, Marketplace
 from hunter.engine.floors import FloorService
 from hunter.services.subscriptions import (
@@ -50,6 +52,30 @@ async def test_key_activation_and_extension(db: Database) -> None:
         with pytest.raises(ValueError):
             await activate_key(session, extended, key)
         assert await revoke_key(session, row.id) is True
+
+
+@pytest.mark.asyncio
+async def test_admin_flags_sync_to_configured_ids(db: Database) -> None:
+    async with db.session() as session:
+        old_admin = await get_or_create_user(session, 501, None, "Old", is_admin=True)
+        new_admin = await get_or_create_user(session, 502, None, "New")
+        regular = await get_or_create_user(session, 503, None, "Regular")
+        assert old_admin.is_admin is True
+        assert new_admin.is_admin is False
+        assert regular.is_admin is False
+
+    async with db.session() as session:
+        demoted, promoted = await sync_admin_flags(session, {502})
+        assert demoted == 1
+        assert promoted == 1
+
+    async with db.session() as session:
+        old = await session.get(User, 501)
+        new = await session.get(User, 502)
+        regular = await session.get(User, 503)
+        assert old is not None and old.is_admin is False
+        assert new is not None and new.is_admin is True
+        assert regular is not None and regular.is_admin is False
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ from typing import cast
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from hunter.bot.catalog import collection_label
 from hunter.bot.keyboards import main_menu
 from hunter.db.engine import Database
 from hunter.db.repo import delete_rule, rules_for_user, set_rule_active
@@ -17,7 +18,10 @@ _MARKET_LABEL = {"any": "Обе", "fragment": "Fragment", "mrkt": "MRKT"}
 
 
 def _rule_text(rule: WatchRule) -> str:
-    collections = ", ".join(rule.collections or []) or "все коллекции"
+    collections = (
+        ", ".join(collection_label(str(item)) for item in (rule.collections or []))
+        or "все коллекции"
+    )
     traits = []
     if rule.models:
         traits.append("модели: " + ", ".join(rule.models))

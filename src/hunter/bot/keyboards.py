@@ -9,6 +9,55 @@ from aiogram.types import (
 
 from hunter.domain import Marketplace
 
+COLLECTION_PAGE_SIZE = 10
+
+
+def collection_menu(items: list[tuple[str, str]], page: int = 0) -> InlineKeyboardMarkup:
+    total_pages = max(1, (len(items) + COLLECTION_PAGE_SIZE - 1) // COLLECTION_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * COLLECTION_PAGE_SIZE
+    page_items = items[start : start + COLLECTION_PAGE_SIZE]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for slug, name in page_items:
+        label = name if len(name) <= 32 else f"{name[:31]}…"
+        pair.append(
+            InlineKeyboardButton(text=label, callback_data=f"filter:col:{slug}")
+        )
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    if total_pages > 1:
+        navigation: list[InlineKeyboardButton] = []
+        if page > 0:
+            navigation.append(
+                InlineKeyboardButton(text="Назад", callback_data=f"filter:colpage:{page - 1}")
+            )
+        navigation.append(
+            InlineKeyboardButton(
+                text=f"{page + 1}/{total_pages}",
+                callback_data=f"filter:colpage:{page}",
+            )
+        )
+        if page < total_pages - 1:
+            navigation.append(
+                InlineKeyboardButton(text="Далее", callback_data=f"filter:colpage:{page + 1}")
+            )
+        rows.append(navigation)
+
+    rows.append(
+        [
+            InlineKeyboardButton(text="Все коллекции", callback_data="filter:colall"),
+            InlineKeyboardButton(text="Ввести вручную", callback_data="filter:colmanual"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data="filter:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [

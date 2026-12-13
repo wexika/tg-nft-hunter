@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hunter.db.tables import (
@@ -146,6 +146,25 @@ async def upsert_listings(
             )
         result.append(UpsertResult(row=row, is_new=False, price_changed=price_changed))
     return result
+
+
+async def sync_admin_flags(
+    session: AsyncSession,
+    admin_ids: set[int],
+) -> tuple[int, int]:
+    if not admin_ids:
+        return 0, 0
+    demoted = await session.execute(
+        update(User)
+        .where(User.is_admin.is_(True), User.id.notin_(admin_ids))
+        .values(is_admin=False)
+    )
+    promoted = await session.execute(
+        update(User).where(User.id.in_(admin_ids)).values(is_admin=True)
+    )
+    return int(getattr(demoted, "rowcount", 0) or 0), int(
+        getattr(promoted, "rowcount", 0) or 0
+    )
 
 
 async def active_rules(session: AsyncSession) -> list[WatchRule]:

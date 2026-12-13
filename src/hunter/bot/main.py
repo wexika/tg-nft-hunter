@@ -13,6 +13,7 @@ from hunter.bot.handlers import admin, filters, history, start, watchlist
 from hunter.bot.middlewares.access import AccessMiddleware
 from hunter.config import get_settings
 from hunter.db.engine import Database
+from hunter.db.repo import sync_admin_flags
 from hunter.markets.fragment import FragmentClient
 from hunter.markets.mrkt import MrktClient
 from hunter.markets.mrkt_auth import MrktAuth
@@ -47,6 +48,9 @@ async def run() -> None:
     settings.ensure_data_dir()
     db = Database(settings.database_url, ssl=settings.database_ssl)
     await db.init()
+    async with db.session() as session:
+        demoted, promoted = await sync_admin_flags(session, settings.admin_id_set)
+    logger.info("Admin flags synced: demoted=%s promoted=%s", demoted, promoted)
 
     bot = Bot(
         token=settings.bot_token,

@@ -148,6 +148,32 @@ async def upsert_listings(
     return result
 
 
+async def update_listing_price(
+    session: AsyncSession,
+    row: ListingRow,
+    price_ton: float,
+) -> bool:
+    if price_ton <= 0:
+        return False
+    old_price = row.price_ton
+    if abs(old_price - price_ton) / max(old_price, 0.0001) <= 0.005:
+        return False
+    now = datetime.now(UTC)
+    row.last_price_ton = old_price
+    row.price_ton = price_ton
+    row.last_seen_at = now
+    session.add(
+        PriceSnapshot(
+            listing_id=row.id,
+            marketplace=row.marketplace,
+            collection=row.collection,
+            price_ton=price_ton,
+            seen_at=now,
+        )
+    )
+    return True
+
+
 async def sync_admin_flags(
     session: AsyncSession,
     admin_ids: set[int],

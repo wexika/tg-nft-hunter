@@ -13,6 +13,7 @@ from hunter.db.repo import (
     active_rules_and_users,
     recent_alert_exists,
     record_alert,
+    update_listing_price,
     upsert_listings,
 )
 from hunter.domain import Listing, Marketplace, MarketQuery
@@ -85,18 +86,53 @@ class HunterScheduler:
         await self._poll(Marketplace.FRAGMENT.value, self.fragment)
 
     async def poll_mrkt_once(self) -> None:
-        if (
-            not self.settings.mrkt_auth_token
-            and not self.settings.telegram_session
-            and not self.settings.mrkt_init_data
-        ):
+        missing = [
+            name
+            for name, value in (
+                ("MRKT_AUTH_TOKEN", self.settings.mrkt_auth_token),
+                ("MRKT_INIT_DATA", self.settings.mrkt_init_data),
+                ("TELEGRAM_SESSION", self.settings.telegram_session),
+            )
+            if not value
+        ]
+        if len(missing) == 3:
             if not self._mrkt_warned:
                 logger.warning(
-                    "MRKT отключён: задайте MRKT_AUTH_TOKEN или TELEGRAM_SESSION для авторизации"
+                    "MRKT отключён: нет ни одного способа авторизации. "
+                    "Добавьте MRKT_AUTH_TOKEN, MRKT_INIT_DATA или "
+                    "TELEGRAM_SESSION (+ TELEGRAM_API_ID/HASH)."
                 )
                 self._mrkt_warned = True
             return
+        if self._mrkt_warned:
+            logger.info("MRKT снова включён: авторизация найдена")
+            self._mrkt_warned = False
         await self._poll(Marketplace.MRKT.value, self.mrkt)
+
+    async def _verify_price(
+        self,
+        client: MarketClient,
+        listing: Listing,
+        cache: dict[tuple[str, str], Listing | None],
+    ) -> Listing | None:
+        key = (listing.marketplace, listing.external_id)
+        if key in cache:
+            return cache[key]
+        verify = getattr(client, "verify", None)
+        if not callable(verify):
+            cache[key] = listing
+            return listing
+        try:
+            verified = await verify(listing)
+        except MarketError as exc:
+            logger.warning("Price verification failed for %s: %s", listing.external_id, exc)
+            cache[key] = None
+            return None
+        if verified.sale_available is False or not verified.price_verified:
+            cache[key] = None
+            return None
+        cache[key] = verified
+        return verified
 
     async def _poll(self, marketplace: str, client: MarketClient) -> None:
         async with self.db.session() as session:
@@ -139,6 +175,7 @@ class HunterScheduler:
                 (item.row.marketplace, item.row.external_id): item.row for item in upserts
             }
             sent_this_poll: set[tuple[int, int]] = set()
+            verified_prices: dict[tuple[str, str], Listing | None] = {}
             for rule, user in pairs:
                 if rule.marketplace not in {Marketplace.ANY.value, marketplace}:
                     continue
@@ -168,11 +205,29 @@ class HunterScheduler:
                     deal = self.engine.evaluate(criteria, listing, floor)
                     if deal is None:
                         continue
+                    verified = await self._verify_price(client, listing, verified_prices)
+                    if verified is None:
+                        continue
+                    deal = self.engine.evaluate(criteria, verified, floor)
+                    if deal is None:
+                        continue
+                    price_changed = await update_listing_price(
+                        session,
+                        row,
+                        verified.price_ton,
+                    )
+                    if price_changed:
+                        logger.info(
+                            "Verified %s %s price: %.4f TON (search price was different)",
+                            verified.marketplace,
+                            verified.external_id,
+                            verified.price_ton,
+                        )
                     if await recent_alert_exists(
                         session,
                         user.id,
                         row.id,
-                        listing.price_ton,
+                        verified.price_ton,
                         self.settings.alert_cooldown_hours,
                     ):
                         continue
@@ -189,7 +244,7 @@ class HunterScheduler:
                             user.id,
                             rule.id,
                             row.id,
-                            listing.price_ton,
+                            verified.price_ton,
                             deal.discount,
                         )
             await self.floors.update_for_listings(session, listings)

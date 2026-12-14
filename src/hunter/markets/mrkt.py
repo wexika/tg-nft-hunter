@@ -71,6 +71,8 @@ class MrktClient(MarketClient):
         self._token_lock = asyncio.Lock()
         self._last_request = 0.0
         self._throttle_lock = asyncio.Lock()
+        self._collection_aliases_cache: dict[str, str] = {}
+        self._collections_loaded_at = 0.0
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -93,13 +95,19 @@ class MrktClient(MarketClient):
             self.token = await self.auth.refresh()
             return self.token
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
         for attempt in range(2):
             token = await self._ensure_token(force=attempt > 0)
             headers = {**self._client.headers, "Authorization": token}
             await self._throttle()
             try:
-                response = await self._client.post(
+                response = await self._client.request(
+                    method,
                     f"{self.api_base}/{path.lstrip('/')}",
                     json=payload,
                     headers=headers,
@@ -107,6 +115,8 @@ class MrktClient(MarketClient):
             except httpx.HTTPError as exc:
                 raise MarketError(f"MRKT request failed: {exc}") from exc
 
+            if response.status_code == 404:
+                return None
             if response.status_code in {401, 403} and attempt == 0:
                 logger.info("MRKT token rejected, refreshing")
                 continue
@@ -120,15 +130,111 @@ class MrktClient(MarketClient):
                 raise MarketError("MRKT returned non-JSON response") from exc
         raise MarketError("MRKT request failed after token refresh")
 
+    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = await self._request("POST", path, payload)
+        if data is None:
+            raise MarketError(f"MRKT HTTP 404: {path}")
+        return data
+
+    async def _get(self, path: str) -> Any:
+        return await self._request("GET", path)
+
+    async def _collection_aliases(self) -> dict[str, str]:
+        """Map bot/Fragment-style collection identifiers to MRKT names.
+
+        The bot stores Fragment slugs such as ``plushpepe``. MRKT expects
+        display names such as ``Plush Pepe`` in ``collectionNames``. Fetching
+        the collection dictionary once avoids sending unknown names to the
+        market search endpoint.
+        """
+        now = time.monotonic()
+        if self._collection_aliases_cache and now - self._collections_loaded_at < 600:
+            return self._collection_aliases_cache
+
+        try:
+            data = await self._get("/gifts/collections")
+        except MarketError as exc:
+            logger.warning("Cannot load MRKT collections: %s", exc)
+            return self._collection_aliases_cache
+        if data is None:
+            return self._collection_aliases_cache
+
+        items: Any = data
+        if isinstance(data, dict):
+            items = (
+                data.get("collections")
+                or data.get("items")
+                or data.get("data")
+                or []
+            )
+        if not isinstance(items, list):
+            logger.warning("Unexpected MRKT collections response: %r", type(data))
+            return self._collection_aliases_cache
+
+        aliases: dict[str, str] = {}
+        for item in items:
+            if isinstance(item, str):
+                name = item.strip()
+            elif isinstance(item, dict):
+                name = str(
+                    item.get("name")
+                    or item.get("collectionName")
+                    or item.get("title")
+                    or ""
+                ).strip()
+            else:
+                continue
+            if not name:
+                continue
+            key = _collection_slug(name)
+            if not key:
+                continue
+            aliases[key] = name
+            # Fragment slugs are often singular while MRKT names are plural
+            # (plushpepe -> "Plush Pepes") or the other way round.
+            if key.endswith("s") and len(key) > 1:
+                aliases.setdefault(key[:-1], name)
+
+        if aliases:
+            self._collection_aliases_cache = aliases
+            self._collections_loaded_at = now
+        else:
+            logger.warning("MRKT collections response is empty")
+        return aliases
+
+    async def _resolve_collections(self, values: list[str]) -> list[str]:
+        if not values:
+            return []
+        aliases = await self._collection_aliases()
+        resolved: list[str] = []
+        for value in values:
+            raw = str(value).strip()
+            if not raw:
+                continue
+            key = _collection_slug(raw)
+            name = aliases.get(key)
+            if name is None and key.endswith("s"):
+                name = aliases.get(key[:-1])
+            if name is None:
+                logger.warning(
+                    "MRKT collection %r not found in /gifts/collections; sending as-is",
+                    raw,
+                )
+                name = raw
+            if name not in resolved:
+                resolved.append(name)
+        return resolved
+
     async def search(self, query: MarketQuery) -> list[Listing]:
         result: list[Listing] = []
         cursor = query.cursor or ""
         seen: set[str] = set()
         pages = 0
+        collection_names = await self._resolve_collections(query.collections)
         while len(result) < query.limit and pages < 5:
             pages += 1
             payload = {
-                "collectionNames": query.collections,
+                "collectionNames": collection_names,
                 "modelNames": query.models,
                 "backdropNames": query.backdrops,
                 "symbolNames": query.symbols,
@@ -136,15 +242,32 @@ class MrktClient(MarketClient):
                 "lowToHigh": True,
                 "maxPrice": None,
                 "minPrice": None,
-                "mintable": None,
                 "number": None,
                 "count": min(20, max(1, query.limit - len(result))),
                 "cursor": cursor,
                 "query": None,
-                "promotedFirst": False,
+                "removeSelfSales": None,
+                "giftType": None,
+                "isPremarket": None,
+                "isNew": None,
+                "luckyBuy": None,
+                "luckybuyCashback": None,
+                "craftable": None,
+                "isCrafted": None,
+                "receiveMethod": None,
+                "tgCanBeCraftedFrom": None,
+                "isTransferable": None,
+                "availableForStaking": None,
+                "forGame": None,
             }
             data = await self._post("/gifts/saling", payload)
             gifts = data.get("gifts") or []
+            if not gifts:
+                logger.info(
+                    "MRKT search returned 0 gifts (collections=%s, cursor=%s)",
+                    collection_names or "*",
+                    cursor or "start",
+                )
             for gift in gifts:
                 listing = self._to_listing(gift)
                 if listing is None or listing.external_id in seen:
@@ -161,6 +284,47 @@ class MrktClient(MarketClient):
             if not cursor or not gifts:
                 break
         return result
+
+    async def verify(self, listing: Listing) -> Listing:
+        try:
+            data = await self._get(f"/gifts/gift/{listing.external_id}")
+        except MarketError as exc:
+            logger.warning("Cannot verify MRKT price for %s: %s", listing.external_id, exc)
+            listing.price_verified = False
+            return listing
+        if data is None:
+            listing.price_verified = False
+            listing.sale_available = False
+            return listing
+
+        raw_gift = data.get("gift")
+        gift: dict[str, Any] = raw_gift if isinstance(raw_gift, dict) else data
+        price = _nano_to_ton(gift.get("salePrice") or gift.get("price"))
+        if price <= 0:
+            listing.price_verified = False
+            listing.sale_available = False
+            return listing
+
+        listing.price_ton = price
+        listing.price_verified = True
+        listing.sale_available = True
+        for attr, key in (
+            ("model", "modelName"),
+            ("backdrop", "backdropName"),
+            ("symbol", "symbolName"),
+        ):
+            value = gift.get(key)
+            if value:
+                setattr(listing, attr, str(value))
+        for attr, key in (
+            ("model_rarity", "modelRarityPerMille"),
+            ("backdrop_rarity", "backdropRarityPerMille"),
+            ("symbol_rarity", "symbolRarityPerMille"),
+        ):
+            value = _per_mille_to_percent(gift.get(key))
+            if value is not None:
+                setattr(listing, attr, value)
+        return listing
 
     def _to_listing(self, gift: dict[str, Any]) -> Listing | None:
         sale_price = _nano_to_ton(gift.get("salePrice"))

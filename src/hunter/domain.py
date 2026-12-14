@@ -36,6 +36,8 @@ class Listing:
     mintable: bool | None = None
     url: str = ""
     image_url: str = ""
+    price_verified: bool = False
+    sale_available: bool | None = None
     first_seen_at: datetime | None = None
     last_seen_at: datetime | None = None
 

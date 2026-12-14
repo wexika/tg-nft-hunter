@@ -34,6 +34,18 @@ class FakeClient:
         return None
 
 
+class FakeVerifyClient(FakeClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.verified_prices: dict[str, float] = {}
+
+    async def verify(self, listing: Listing) -> Listing:
+        listing.price_ton = self.verified_prices.get(listing.external_id, listing.price_ton)
+        listing.price_verified = True
+        listing.sale_available = True
+        return listing
+
+
 class FakeAlerts:
     def __init__(self) -> None:
         self.sent = []
@@ -116,3 +128,73 @@ async def test_first_poll_alerts_against_market_sample(db: Database) -> None:
     assert len(alerts.sent) == 1
     assert alerts.sent[0][1] == "plushpepe-50"
     assert alerts.sent[0][2] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_skips_when_verified_price_drops_deal(db: Database) -> None:
+    async with db.session() as session:
+        user = await get_or_create_user(session, 505, None, "Buyer")
+        key, _ = await create_access_key(session, "standard", 30, 1)
+        await activate_key(session, user, key)
+        await create_rule(
+            session,
+            user.id,
+            "Cheap",
+            Marketplace.FRAGMENT.value,
+            ["plushpepe"],
+            [],
+            [],
+            [],
+            None,
+            0.15,
+            0,
+        )
+
+    settings = Settings(bot_token="test", database_url="sqlite+aiosqlite://")
+    client = FakeVerifyClient()
+    alerts = FakeAlerts()
+    scheduler = HunterScheduler(settings, db, alerts, client, client)  # type: ignore[arg-type]
+
+    await scheduler.poll_fragment_once()
+    assert alerts.sent == []
+
+    client.prices = [80.0, 100.0, 110.0, 120.0, 130.0]
+    client.verified_prices["plushpepe-80"] = 95.0
+    await scheduler.poll_fragment_once()
+    assert alerts.sent == []
+
+
+@pytest.mark.asyncio
+async def test_scheduler_alerts_with_verified_price(db: Database) -> None:
+    async with db.session() as session:
+        user = await get_or_create_user(session, 606, None, "Buyer")
+        key, _ = await create_access_key(session, "standard", 30, 1)
+        await activate_key(session, user, key)
+        await create_rule(
+            session,
+            user.id,
+            "Cheap",
+            Marketplace.FRAGMENT.value,
+            ["plushpepe"],
+            [],
+            [],
+            [],
+            None,
+            0.15,
+            0,
+        )
+
+    settings = Settings(bot_token="test", database_url="sqlite+aiosqlite://")
+    client = FakeVerifyClient()
+    alerts = FakeAlerts()
+    scheduler = HunterScheduler(settings, db, alerts, client, client)  # type: ignore[arg-type]
+
+    await scheduler.poll_fragment_once()
+    assert alerts.sent == []
+
+    client.prices = [80.0, 100.0, 110.0, 120.0, 130.0]
+    client.verified_prices["plushpepe-80"] = 70.0
+    await scheduler.poll_fragment_once()
+    assert len(alerts.sent) == 1
+    assert alerts.sent[0][1] == "plushpepe-80"
+    assert alerts.sent[0][2] == pytest.approx(0.3)

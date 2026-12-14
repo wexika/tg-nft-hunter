@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 
@@ -18,6 +19,38 @@ logger = logging.getLogger(__name__)
 
 _AJ_INIT_RE = re.compile(r"ajInit\((\{.*?\})\);", re.DOTALL)
 _SLUG_RE = re.compile(r"/gift/([a-z0-9-]+)-(\d+)")
+_DETAILS_TTL_SECONDS = 15.0
+
+
+@dataclass(slots=True)
+class ItemDetails:
+    price_ton: float | None = None
+    sale_available: bool | None = None
+    traits: dict[str, tuple[str, float]] = field(default_factory=dict)
+
+
+def _ton_price(value: object) -> float | None:
+    if value is None:
+        return None
+    text = str(value).replace("\xa0", "").replace(" ", "").replace("TON", "")
+    text = re.sub(r"[^0-9,.-]", "", text)
+    if not text:
+        return None
+    if "," in text and "." in text:
+        text = text.replace(",", "")
+    elif "," in text:
+        groups = text.split(",")
+        if all(group.isdigit() for group in groups) and all(
+            len(group) == 3 for group in groups[1:]
+        ):
+            text = "".join(groups)
+        else:
+            text = text.replace(",", ".")
+    try:
+        price = float(text)
+    except ValueError:
+        return None
+    return price if price > 0 else None
 
 
 class FragmentClient(MarketClient):
@@ -43,6 +76,7 @@ class FragmentClient(MarketClient):
         self._session_lock = asyncio.Lock()
         self._collections_cache: list[dict[str, str]] = []
         self._collections_at: datetime | None = None
+        self._details_cache: dict[str, tuple[float, ItemDetails]] = {}
         self._last_request = 0.0
         self._throttle_lock = asyncio.Lock()
 
@@ -185,11 +219,8 @@ class FragmentClient(MarketClient):
             price_el = item.select_one(".tm-grid-item-value")
             if price_el is None:
                 continue
-            try:
-                price = float(price_el.get_text(strip=True).replace(",", "").replace(" ", ""))
-            except ValueError:
-                continue
-            if price <= 0:
+            price = _ton_price(price_el.get_text(strip=True))
+            if price is None:
                 continue
             name_el = item.select_one(".item-name")
             image_el = item.select_one("img.tm-grid-thumb") or item.select_one("img")
@@ -241,19 +272,41 @@ class FragmentClient(MarketClient):
         self._collections_at = datetime.now(UTC)
         return items
 
-    async def enrich(self, listing: Listing) -> Listing:
-        if not listing.url:
-            return listing
-        try:
-            await self._throttle()
-            response = await self._client.get(listing.url)
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            logger.debug("Cannot enrich %s: %s", listing.external_id, exc)
-            return listing
+    def _parse_item_details(self, html: str) -> ItemDetails:
+        soup = BeautifulSoup(html, "html.parser")
+        details = ItemDetails()
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        traits: dict[str, tuple[str, float] | None] = {}
+        buy_button = soup.select_one(".js-buy-now-btn[data-bid-amount]")
+        if buy_button is not None:
+            details.price_ton = _ton_price(buy_button.get("data-bid-amount"))
+            if details.price_ton is not None:
+                details.sale_available = True
+
+        if details.price_ton is None:
+            for row in soup.select("tr"):
+                cells = row.select("td")
+                if len(cells) < 2:
+                    continue
+                label = cells[0].get_text(" ", strip=True).casefold()
+                if label not in {"sell price", "sale price", "price"}:
+                    continue
+                value_el = cells[1].select_one(
+                    ".table-cell-value, .tm-value, .table-cell-value-link"
+                )
+                if value_el is None:
+                    continue
+                details.price_ton = _ton_price(value_el.get_text(" ", strip=True))
+                if details.price_ton is not None:
+                    details.sale_available = True
+                    break
+
+        page_text = soup.get_text(" ", strip=True).casefold()
+        if details.price_ton is None and any(
+            marker in page_text
+            for marker in ("not for sale", "sale ended", "no longer for sale")
+        ):
+            details.sale_available = False
+
         for row in soup.select("tr"):
             cells = row.select("td")
             if len(cells) < 2:
@@ -265,21 +318,78 @@ class FragmentClient(MarketClient):
             rarity_el = cells[1].select_one(".tm-rarity")
             if not value_el:
                 continue
-            rarity = None
+            rarity = 0.0
             if rarity_el:
                 raw = rarity_el.get_text(strip=True).replace("%", "").replace(",", ".").strip()
                 try:
                     rarity = float(raw)
                 except ValueError:
-                    rarity = None
-            traits[label] = (value_el.get_text(strip=True), rarity or 0.0)
+                    rarity = 0.0
+            details.traits[label] = (value_el.get_text(strip=True), rarity)
+        return details
 
-        if "Model" in traits and traits["Model"]:
-            listing.model, listing.model_rarity = traits["Model"]
-        if "Backdrop" in traits and traits["Backdrop"]:
-            listing.backdrop, listing.backdrop_rarity = traits["Backdrop"]
-        if "Symbol" in traits and traits["Symbol"]:
-            listing.symbol, listing.symbol_rarity = traits["Symbol"]
+    async def _load_details(
+        self,
+        listing: Listing,
+        force: bool = False,
+    ) -> ItemDetails:
+        cached = self._details_cache.get(listing.external_id)
+        if (
+            not force
+            and cached is not None
+            and time.monotonic() - cached[0] < _DETAILS_TTL_SECONDS
+        ):
+            return cached[1]
+        await self._throttle()
+        response = await self._client.get(listing.url)
+        response.raise_for_status()
+        details = self._parse_item_details(response.text)
+        self._details_cache[listing.external_id] = (time.monotonic(), details)
+        return details
+
+    def _apply_details(self, listing: Listing, details: ItemDetails) -> None:
+        if details.price_ton is not None:
+            listing.price_ton = details.price_ton
+            listing.price_verified = True
+            listing.sale_available = True
+        else:
+            listing.price_verified = False
+            listing.sale_available = details.sale_available
+
+        if "Model" in details.traits:
+            listing.model, listing.model_rarity = details.traits["Model"]
+        if "Backdrop" in details.traits:
+            listing.backdrop, listing.backdrop_rarity = details.traits["Backdrop"]
+        if "Symbol" in details.traits:
+            listing.symbol, listing.symbol_rarity = details.traits["Symbol"]
+
+    async def enrich(self, listing: Listing) -> Listing:
+        if not listing.url:
+            return listing
+        try:
+            details = await self._load_details(listing)
+        except (httpx.HTTPError, MarketError) as exc:
+            logger.debug("Cannot enrich %s: %s", listing.external_id, exc)
+            return listing
+        self._apply_details(listing, details)
+        return listing
+
+    async def verify(self, listing: Listing) -> Listing:
+        if not listing.url:
+            listing.price_verified = False
+            return listing
+        try:
+            details = await self._load_details(listing, force=True)
+        except (httpx.HTTPError, MarketError) as exc:
+            logger.warning("Cannot verify price for %s: %s", listing.external_id, exc)
+            listing.price_verified = False
+            return listing
+        self._apply_details(listing, details)
+        if not listing.price_verified:
+            logger.warning(
+                "Fragment did not expose a buy-now price for %s; skip alert",
+                listing.external_id,
+            )
         return listing
 
     async def enrich_many(self, listings: list[Listing], limit: int = 12) -> list[Listing]:
